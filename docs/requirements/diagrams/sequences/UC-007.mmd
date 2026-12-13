@@ -1,0 +1,16 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant spec as SpecREPL
+    participant arch as Spec Architect (tools on)
+    participant pc as ProjectContext
+    dev->>spec: ca --spec
+    spec->>arch: greet
+    loop until /finalize
+        dev->>spec: answer
+        spec->>arch: run(history)
+    end
+    dev->>spec: /finalize
+    spec->>arch: write_file(spec path)
+    spec->>pc: update_from_spec
+    spec-->>dev: next-step panel

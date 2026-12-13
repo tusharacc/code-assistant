@@ -1,0 +1,11 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL / Orchestrator
+    participant pipe as Pipeline._detect_resume_point
+    participant fs as .ca_pipeline artifacts
+    dev->>repl: ca --pipeline --resume-pipeline
+    repl->>pipe: run(task) with resume=True
+    pipe->>fs: find latest, read 01..08
+    fs-->>pipe: artifact contents
+    pipe-->>dev: Resuming from phase N

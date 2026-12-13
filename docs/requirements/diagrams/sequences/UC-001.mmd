@@ -1,0 +1,18 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL._handle_input
+    participant rag as CodebaseRetriever
+    participant orch as Orchestrator
+    participant ollama as Ollama server
+    dev->>repl: free text
+    opt RAG ready and len(text) >= 30
+        repl->>rag: query(text)
+        rag-->>repl: formatted chunks
+    end
+    repl->>orch: run(text)
+    orch->>ollama: classify intent (temperature 0)
+    ollama-->>orch: conversational
+    orch->>ollama: Architect.run (streamed, no tools)
+    ollama-->>orch: answer
+    orch-->>repl: new messages

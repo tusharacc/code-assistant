@@ -1,0 +1,19 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant orch as Orchestrator._run_debate
+    participant arch as Architect Agent
+    participant impl as Implementer Agent
+    dev->>orch: complex request
+    orch->>arch: propose plan
+    arch-->>orch: plan
+    orch->>impl: review plan: AGREE or REVISE
+    impl-->>orch: verdict
+    alt REVISE and debate_rounds >= 2
+        orch->>arch: revise plan
+        arch-->>orch: revised plan
+    else AGREE
+        orch->>orch: keep original plan
+    end
+    orch->>impl: implement agreed plan with tools
+    impl-->>dev: files written
