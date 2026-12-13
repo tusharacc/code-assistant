@@ -1,0 +1,8 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant cli as main._run_quick
+    participant ollama as Ollama server
+    dev->>cli: ca -q query
+    cli->>ollama: chat(stream, architect model, keep_alive=0)
+    ollama-->>dev: streamed tokens

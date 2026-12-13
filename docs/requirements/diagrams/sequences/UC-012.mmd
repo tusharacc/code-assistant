@@ -1,0 +1,9 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL._handle_slash
+    participant cfg as config (Config singleton)
+    dev->>repl: /config
+    repl->>cfg: config_sources()
+    cfg-->>repl: field → project|machine|env|default
+    repl-->>dev: settings table

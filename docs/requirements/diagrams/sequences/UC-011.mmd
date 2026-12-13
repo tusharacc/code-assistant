@@ -1,0 +1,12 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL
+    participant idx as CodebaseIndexer
+    participant ollama as Ollama server
+    participant chroma as ChromaDB (.chroma)
+    dev->>repl: /index dir
+    repl->>idx: index_directory(dir)
+    idx->>ollama: embed(chunks)
+    idx->>chroma: upsert
+    repl-->>dev: N chunks total

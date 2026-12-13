@@ -1,0 +1,20 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant orch as Orchestrator
+    participant impl as Implementer Agent
+    participant arch as Architect Agent
+    participant tools as tools.registry.execute_tool
+    participant ollama as Ollama server
+    dev->>orch: request
+    orch->>impl: _run_single
+    impl->>ollama: chat(messages, tool schemas)
+    loop model returns tool calls (max 20 rounds)
+        impl->>tools: execute_tool(name, args)
+        tools-->>impl: result string
+    end
+    opt @@QUESTION_FOR_ARCHITECT@@ in reply (max 5)
+        orch->>arch: question
+        arch-->>orch: answer
+    end
+    orch-->>dev: final text
