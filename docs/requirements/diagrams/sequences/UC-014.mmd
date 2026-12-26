@@ -1,0 +1,15 @@
+sequenceDiagram
+    autonumber
+    participant agent as Agent
+    participant tool as file_ops / shell
+    participant ui as ui.console.confirm
+    actor dev as Developer
+    agent->>tool: write_file / edit_file / run_shell
+    tool->>ui: confirm()
+    alt auto_approve or non-TTY
+        ui-->>tool: True
+    else interactive
+        ui->>dev: y/N?
+        dev-->>ui: answer
+    end
+    tool-->>agent: result or Error:

@@ -1,0 +1,14 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant cli as main --discover-models
+    participant md as model_discovery
+    participant lib as Ollama model library (ollama.com)
+    dev->>cli: ca --discover-models
+    cli->>md: get_recommendations(use_cache=False)
+    md->>lib: query model library
+    lib-->>md: models
+    cli-->>dev: table + confirm?
+    opt confirmed
+        cli->>cli: write ~/.code-assistant/config.toml
+    end

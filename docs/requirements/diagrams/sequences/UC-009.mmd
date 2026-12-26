@@ -1,0 +1,12 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL
+    participant hist as History
+    participant store as session.persistence
+    dev->>repl: /save name
+    repl->>store: save_session(history, name)
+    dev->>repl: /resume name
+    repl->>store: load_session(name)
+    store-->>repl: messages
+    repl->>hist: clear + append

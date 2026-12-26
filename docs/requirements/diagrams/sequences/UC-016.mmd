@@ -1,0 +1,8 @@
+sequenceDiagram
+    autonumber
+    participant pipe as Pipeline
+    participant enr as feedback.enricher
+    participant col as feedback.collector
+    pipe->>enr: enrich_impl_system / enrich_tester_system
+    pipe->>col: collect(pipeline, task)
+    col->>col: save(records) to feedback.jsonl

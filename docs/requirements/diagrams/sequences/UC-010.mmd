@@ -1,0 +1,8 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant repl as REPL._add_context / main()
+    participant hist as History.add_context_file
+    dev->>repl: /add path or --req-file path
+    repl->>hist: add_context_file(path, content)
+    repl-->>dev: Added N chars

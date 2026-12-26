@@ -1,0 +1,14 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant trepl as TestREPL
+    participant qa as Test-Spec Agent
+    dev->>trepl: ca --test
+    trepl->>qa: start session
+    loop until /finalize
+        dev->>trepl: message
+        trepl->>qa: run(history)
+    end
+    dev->>trepl: /finalize
+    trepl->>qa: write_file(test doc)
+    trepl-->>dev: path + next steps

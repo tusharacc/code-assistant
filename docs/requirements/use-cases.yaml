@@ -1,0 +1,1554 @@
+version: 1
+system:
+  name: Code Assistant (ca)
+  description: Local CLI/REPL coding assistant that drives Ollama models (architect, implementer, 
+    reviewer, tester) to answer questions, write code, run a 7-phase pipeline, and draft specs and 
+    test documents.
+actors:
+  - id: A-developer
+    name: Developer
+  - id: A-ollama
+    name: Ollama server
+    kind: system
+  - id: A-git
+    name: Git repository
+    kind: system
+  - id: A-ollama-library
+    name: Ollama model library (ollama.com)
+    kind: system
+  - id: A-web
+    name: Web / search provider
+    kind: secondary
+use_cases:
+  - id: UC-001
+    title: Ask a question about code
+    goal: Developer gets an explanation or analysis without any file being changed
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Fast answer grounded in the project
+    preconditions:
+      - Ollama is running and the architect model is pulled
+    trigger: Developer types free text in the REPL (or passes a one-shot prompt) that the classifier
+      labels 'conversational'
+    main_flow:
+      - Developer enters text in the REPL
+      - System retrieves RAG chunks when the RAG index exists and the input is at least 30 
+        characters
+      - 'System classifies the intent with the classification model (default: architect model)'
+      - System routes a 'conversational' intent to the Architect, which has no tools
+      - System streams the answer and appends the turn to the session history
+    extensions:
+      - at: 2
+        condition: RAG index missing or input shorter than 30 characters
+        steps:
+          - System skips retrieval and continues at step 3
+      - at: 3
+        condition: Classification fails or returns an unknown label
+        steps:
+          - System treats the intent as 'implementation' and continues as UC-002
+      - at: 4
+        condition: Pipeline mode is on
+        steps:
+          - System ignores the 'conversational' label only when --pipeline forced the pipeline; 
+            otherwise conversational input still goes to the Architect
+    errors:
+      - at: 5
+        condition: Developer presses Ctrl-C while streaming
+        steps:
+          - System prints '(interrupted)' and nothing is added to history
+      - at: 4
+        condition: Ollama unreachable or model missing
+        steps:
+          - System shows the Ollama error and the REPL keeps running
+    postconditions:
+      success:
+        - Answer shown
+        - User and assistant messages appended to history
+        - No file changed
+      failure:
+        - History unchanged
+    acceptance_criteria:
+      - id: UC-001-AC1
+        text: A 'conversational' classification invokes only the Architect agent, which has no tool 
+          schemas
+      - id: UC-001-AC2
+        text: RAG context is queried only when the index is ready and the stripped input is >= 30 
+          characters
+      - id: UC-001-AC3
+        text: Ctrl-C during a turn returns to the prompt without exiting and without adding messages
+          to history
+    nfr:
+      - Classification call uses temperature 0 and at most 10 generated tokens
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL._handle_input
+        - id: rag
+          name: CodebaseRetriever
+        - id: orch
+          name: Orchestrator
+        - id: ollama
+          actor: A-ollama
+      steps:
+        - from: dev
+          to: repl
+          msg: free text
+        - opt:
+            when: RAG ready and len(text) >= 30
+            steps:
+              - from: repl
+                to: rag
+                msg: query(text)
+              - from: rag
+                to: repl
+                msg: formatted chunks
+                reply: true
+        - from: repl
+          to: orch
+          msg: run(text)
+        - from: orch
+          to: ollama
+          msg: classify intent (temperature 0)
+        - from: ollama
+          to: orch
+          msg: conversational
+          reply: true
+        - from: orch
+          to: ollama
+          msg: Architect.run (streamed, no tools)
+        - from: ollama
+          to: orch
+          msg: answer
+          reply: true
+        - from: orch
+          to: repl
+          msg: new messages
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-002
+    title: Implement a task with the single agent
+    goal: Developer gets code written or edited in the working directory by the Implementer
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Correct files on disk without clobbering existing work
+    preconditions:
+      - Ollama is running and the implementer model is pulled
+    trigger: Developer enters an implementation request and neither pipeline nor debate applies
+    main_flow:
+      - Developer enters the request
+      - System classifies the intent as 'implementation' (or 'complex' with debate off)
+      - System runs the Implementer with tools and optional RAG context
+      - Implementer calls tools (read_file, write_file, edit_file, list_dir, glob_files, run_shell, 
+        compute_file_sha256, search_codebase, find_symbols, fetch_url, web_search) until it answers 
+        without a tool call
+      - System shows each tool call and result and appends all messages to history
+    extensions:
+      - at: 4
+        condition: 'Implementer emits @@QUESTION_FOR_ARCHITECT: ...@@'
+        steps:
+          - System sends the question to the Architect (separate context)
+          - System feeds the answer back and the Implementer continues
+          - At most 5 Q&A rounds; then a warning is logged and the turn ends
+      - at: 4
+        condition: Model prints code or tool calls as text instead of using the tool API
+        steps:
+          - System parses text tool calls (JSON / key-value) and executes them
+          - If none are found and code is detected, System sends up to 3 escalating recovery prompts
+      - at: 4
+        condition: Every tool call in a round returns 'No changes'
+        steps:
+          - System tells the model the task is complete and stops the loop
+    errors:
+      - at: 4
+        condition: More than 20 tool rounds in one run
+        steps:
+          - System stops the agent loop
+      - at: 4
+        condition: 'A tool returns an Error: string'
+        steps:
+          - Error is returned to the model, which may retry
+    postconditions:
+      success:
+        - Requested files created or edited
+        - Messages appended to history
+      failure:
+        - Partial edits may remain on disk
+    acceptance_criteria:
+      - id: UC-002-AC1
+        text: A tool result longer than 8000 characters is truncated with an omission note before 
+          being returned to the model, unless it starts with 'Error'
+      - id: UC-002-AC2
+        text: The agent loop makes at most 20 tool rounds per run
+      - id: UC-002-AC3
+        text: A @@QUESTION_FOR_ARCHITECT@@ tag triggers an Architect answer and a continuation, up 
+          to 5 rounds
+    nfr:
+      - Default model qwen2.5-coder:14b; context window num_ctx = 32768; temperature 0.2
+    relations:
+      - type: include
+        target: UC-014
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: orch
+          name: Orchestrator
+        - id: impl
+          name: Implementer Agent
+        - id: arch
+          name: Architect Agent
+        - id: tools
+          name: tools.registry.execute_tool
+        - id: ollama
+          actor: A-ollama
+      steps:
+        - from: dev
+          to: orch
+          msg: request
+        - from: orch
+          to: impl
+          msg: _run_single
+        - from: impl
+          to: ollama
+          msg: chat(messages, tool schemas)
+        - loop:
+            when: model returns tool calls (max 20 rounds)
+            steps:
+              - from: impl
+                to: tools
+                msg: execute_tool(name, args)
+              - from: tools
+                to: impl
+                msg: result string
+                reply: true
+        - opt:
+            when: '@@QUESTION_FOR_ARCHITECT@@ in reply (max 5)'
+            steps:
+              - from: orch
+                to: arch
+                msg: question
+              - from: arch
+                to: orch
+                msg: answer
+                reply: true
+        - from: orch
+          to: dev
+          msg: final text
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-003
+    title: Run a dual-agent debate on a complex task
+    goal: Developer gets a plan challenged by a second model before it is implemented
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Better design before code is written
+    preconditions:
+      - Debate mode on (default)
+      - Pipeline mode off
+      - Classifier labels the request 'complex'
+    trigger: Developer enters a large feature or refactor request
+    main_flow:
+      - System classifies the request as 'complex' and selects debate
+      - Architect proposes a plan without writing full code
+      - 'Implementer reviews the plan and answers AGREE or REVISE: critique'
+      - System runs the Implementer to execute the final plan with tools
+      - System appends all messages to history
+    extensions:
+      - at: 3
+        condition: Reply contains REVISE and debate_rounds >= 2
+        steps:
+          - Architect revises the plan
+          - Implementation uses the revised plan
+      - at: 3
+        condition: Reply contains REVISE and debate_rounds < 2
+        steps:
+          - Original plan is used
+      - at: 4
+        condition: Implementer asks @@QUESTION_FOR_ARCHITECT@@
+        steps:
+          - Same Q&A routing as UC-002, max 5 rounds
+    errors:
+      - at: 2
+        condition: Ollama error
+        steps:
+          - System shows the error; turn ends
+    postconditions:
+      success:
+        - Files implemented per the agreed plan
+      failure:
+        - History not updated if the turn is interrupted
+    acceptance_criteria:
+      - id: UC-003-AC1
+        text: Debate runs only when pipeline is not used, debate is enabled and the intent is 
+          'complex'
+      - id: UC-003-AC2
+        text: With debate_rounds = 1 no revision round is run even if the Implementer replies REVISE
+      - id: UC-003-AC3
+        text: '`/debate off` or `--no-debate` makes complex tasks go to the single Implementer'
+    relations:
+      - type: include
+        target: UC-014
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: orch
+          name: Orchestrator._run_debate
+        - id: arch
+          name: Architect Agent
+        - id: impl
+          name: Implementer Agent
+      steps:
+        - from: dev
+          to: orch
+          msg: complex request
+        - from: orch
+          to: arch
+          msg: propose plan
+        - from: arch
+          to: orch
+          msg: plan
+          reply: true
+        - from: orch
+          to: impl
+          msg: 'review plan: AGREE or REVISE'
+        - from: impl
+          to: orch
+          msg: verdict
+          reply: true
+        - alt:
+            - when: REVISE and debate_rounds >= 2
+              steps:
+                - from: orch
+                  to: arch
+                  msg: revise plan
+                - from: arch
+                  to: orch
+                  msg: revised plan
+                  reply: true
+            - when: AGREE
+              steps:
+                - from: orch
+                  to: orch
+                  msg: keep original plan
+        - from: orch
+          to: impl
+          msg: implement agreed plan with tools
+        - from: impl
+          to: dev
+          msg: files written
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-004
+    title: Run the 7-phase pipeline
+    goal: Developer gets a planned, implemented, reviewed, tested and documented change from a task 
+      or spec file
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+      - A-git
+    stakeholders:
+      - who: Developer
+        interest: Verified output on a memory-limited machine (one model in RAM at a time)
+    preconditions:
+      - Pipeline enabled via --pipeline/-p, /pipeline on or use_pipeline=true
+      - Intent is not 'conversational' (always bypassed when --pipeline is passed)
+    trigger: Developer runs `ca --pipeline --req-file spec.txt`, `ca -p "task"` or enters a task 
+      with pipeline on
+    main_flow:
+      - System creates .ca_pipeline/<timestamp>/ and resets the read-before-write tracker
+      - System creates architect, implementer, reviewer and tester agents with keep_alive=0 and 
+        injects few-shot feedback examples
+      - "System snapshots existing source files and, if the git tree is dirty, commits a 'ca: pre-pipeline
+        checkpoint'"
+      - 'Phase 1: Architect writes the plan, saved as 01_arch_plan.md'
+      - "Phase 2: Implementer codes the plan; System verifies the SHA-256 handoff, writes 02_impl_manifest.md
+        and commits 'ca: phase 2 implementer output'"
+      - 'System re-indexes AST and RAG, then Phase 3: Reviewer produces HIGH/MEDIUM/LOW findings (03_review_findings.md)'
+      - "Phase 4: Implementer fixes HIGH and MEDIUM findings (04_fix_manifest.md) and System commits 'ca:
+        phase 4 fix output'"
+      - 'Phase 5: System gathers run instructions and acceptance criteria (05, 06 artifacts)'
+      - 'Phase 6: Tester runs the criteria; on failures the Implementer fixes and the Tester re-runs,
+        up to 3 rounds (07_test_results_rN.md)'
+      - 'Phase 7: documentation phase writes 08_doc_output.md'
+      - System saves feedback examples, updates code_assistant.md and ca_memory/, points 
+        .ca_pipeline/latest to the run, and generates README.md
+      - System tells the developer the pipeline finished and, when started from --req-file, exits 
+        the REPL
+    extensions:
+      - at: 3
+        condition: Directory is not a git repo, git missing, or tree clean
+        steps:
+          - System skips the checkpoint commit and continues
+      - at: 6
+        condition: Reviewer reports missing (phantom) files
+        steps:
+          - Implementer rewrites them and Reviewer re-reviews, up to 2 rounds, then continues with a
+            warning
+      - at: 7
+        condition: No HIGH or MEDIUM findings
+        steps:
+          - System skips phase 4
+      - at: 9
+        condition: All criteria pass in a round
+        steps:
+          - System stops testing early
+      - at: 9
+        condition: Failures remain after round 3
+        steps:
+          - System warns that criteria are still failing and continues to documentation
+      - at: 11
+        condition: --no-readme or readme_enabled=false
+        steps:
+          - System skips README generation
+    errors:
+      - at: 4
+        condition: Architect produced no plan
+        steps:
+          - "System halts with 'Pipeline halted: architect produced no plan.'"
+      - at: 5
+        condition: Implementer made no write_file/edit_file call
+        steps:
+          - 'System halts: review and test need code on disk'
+      - at: 5
+        condition: Handoff files missing or SHA-256 mismatch
+        steps:
+          - 'System halts: reviewer cannot review phantom files'
+      - at: 11
+        condition: Feedback, project-context, ca_memory, symlink or README step fails
+        steps:
+          - System logs a warning and the run still completes
+    postconditions:
+      success:
+        - Artifacts in .ca_pipeline/<ts>/
+        - code_assistant.md, ca_memory/task_log.md and README.md updated
+      failure:
+        - Artifacts of completed phases remain for UC-005; git checkpoint allows `git reset --hard 
+          HEAD~1`
+    acceptance_criteria:
+      - id: UC-004-AC1
+        text: All pipeline agents are created with keep_alive=0 so only one model is loaded at a 
+          time
+      - id: UC-004-AC2
+        text: The pipeline halts before the reviewer when the implementer wrote no files or any 
+          claimed file is missing or has a different SHA-256
+      - id: UC-004-AC3
+        text: At most 3 tester rounds and 2 phantom-fix rounds run
+      - id: UC-004-AC4
+        text: With --pipeline, intent classification is skipped and the task is always run through 
+          the pipeline
+      - id: UC-004-AC5
+        text: "With uncommitted changes a commit 'ca: pre-pipeline checkpoint' is created before phase
+          1"
+      - id: UC-004-AC6
+        text: A failure in feedback collection, project-context update, ca_memory update or README 
+          generation does not abort the run
+      - id: UC-004-AC7
+        text: A REPL started with --req-file and pipeline on exits after the run instead of showing 
+          the prompt
+    nfr:
+      - 'Default pipeline off; models: architect/reviewer/tester 7B, implementer 14B'
+    relations:
+      - type: include
+        target: UC-014
+      - type: include
+        target: UC-015
+      - type: include
+        target: UC-016
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: orch
+          name: Orchestrator
+        - id: pipe
+          name: Pipeline.run
+        - id: ver
+          name: verifier (SHA-256 gate)
+        - id: git
+          actor: A-git
+        - id: ollama
+          actor: A-ollama
+      steps:
+        - from: dev
+          to: orch
+          msg: task (--pipeline / pipeline on)
+        - from: orch
+          to: pipe
+          msg: run(task)
+        - opt:
+            when: tree dirty
+            steps:
+              - from: pipe
+                to: git
+                msg: commit pre-pipeline checkpoint
+        - from: pipe
+          to: ollama
+          msg: 1 Architect plan
+        - from: pipe
+          to: ollama
+          msg: 2 Implementer codes
+        - from: pipe
+          to: ver
+          msg: verify handoff SHA-256
+        - alt:
+            - when: no files or mismatch
+              steps:
+                - from: pipe
+                  to: dev
+                  msg: Pipeline halted
+                  reply: true
+            - when: gate passed
+              steps:
+                - from: pipe
+                  to: git
+                  msg: commit phase 2 output
+        - from: pipe
+          to: ollama
+          msg: 3 Reviewer findings (+ phantom-fix loop <= 2)
+        - from: pipe
+          to: ollama
+          msg: 4 Implementer fixes HIGH/MEDIUM
+        - from: pipe
+          to: ollama
+          msg: 5 gather run info + acceptance criteria
+        - loop:
+            when: failures remain, max 3 rounds
+            steps:
+              - from: pipe
+                to: ollama
+                msg: 6 Tester runs criteria
+              - from: pipe
+                to: ollama
+                msg: Implementer fixes failures
+        - from: pipe
+          to: ollama
+          msg: 7 documentation
+        - from: pipe
+          to: ollama
+          msg: README agent
+        - from: pipe
+          to: dev
+          msg: messages + artifacts
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-005
+    title: Resume a pipeline from the last unfinished phase
+    goal: Developer continues an interrupted or failed pipeline without redoing finished phases
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Do not pay again for work that already succeeded
+    preconditions:
+      - A previous run left artifacts in .ca_pipeline/
+    trigger: Developer starts ca with --resume-pipeline together with --pipeline
+    main_flow:
+      - System finds .ca_pipeline/latest (or the newest timestamped directory)
+      - System inspects artifacts 01..08 to find the first phase that is not done
+      - System rebuilds the state from the artifacts and prints 'Resuming from phase N'
+      - System skips completed phases and runs the rest as in UC-004
+    extensions:
+      - at: 1
+        condition: No previous artifact directory
+        steps:
+          - System prints 'No previous run found — starting fresh.'
+      - at: 2
+        condition: No phase completed
+        steps:
+          - System prints 'No completed phases found' and starts at phase 1
+      - at: 2
+        condition: Reviewer findings mention missing files, or the last test results contain 
+          FAIL/PARTIAL
+        steps:
+          - Phase 3 / phase 6 is run again
+    errors:
+      - at: 2
+        condition: Artifact file unreadable
+        steps:
+          - System treats it as empty and resumes at that phase
+    postconditions:
+      success:
+        - Remaining phases completed
+      failure:
+        - Same as UC-004
+    acceptance_criteria:
+      - id: UC-005-AC1
+        text: Phase 2 counts as done only if 02_impl_manifest.md lists at least one file that still 
+          exists on disk
+      - id: UC-005-AC2
+        text: Phase 6 is repeated when the newest 07_test_results_rN.md has an Overall Verdict FAIL 
+          or PARTIAL
+      - id: UC-005-AC3
+        text: Skipped phases print a '↷ Phase N … skipped' line
+    relations:
+      - type: extend
+        target: UC-004
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL / Orchestrator
+        - id: pipe
+          name: Pipeline._detect_resume_point
+        - id: fs
+          name: .ca_pipeline artifacts
+      steps:
+        - from: dev
+          to: repl
+          msg: ca --pipeline --resume-pipeline
+        - from: repl
+          to: pipe
+          msg: run(task) with resume=True
+        - from: pipe
+          to: fs
+          msg: find latest, read 01..08
+        - from: fs
+          to: pipe
+          msg: artifact contents
+          reply: true
+        - from: pipe
+          to: dev
+          msg: Resuming from phase N
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-006
+    title: Get a quick direct answer
+    goal: Developer gets a one-shot streamed answer with no tools, files or REPL
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Instant command or snippet lookup
+    preconditions:
+      - Ollama running
+    trigger: Developer runs `ca --quick "..."`, `ca -q --req "..."`
+    main_flow:
+      - Developer passes the query
+      - System streams the model answer straight to the terminal, with no headers or panels, and 
+        unloads the model (keep_alive=0)
+    extensions:
+      - at: 1
+        condition: Both --req and the positional argument are given
+        steps:
+          - --req wins
+    errors:
+      - at: 1
+        condition: No query given
+        steps:
+          - System prints how to provide one and exits with code 1
+      - at: 2
+        condition: Ollama error
+        steps:
+          - "System prints 'Ollama error: ...' or 'Error: ...'"
+    postconditions:
+      success:
+        - Answer printed; no file or history change
+      failure:
+        - Error shown
+    acceptance_criteria:
+      - id: UC-006-AC1
+        text: Quick mode never calls tools and never starts the REPL
+      - id: UC-006-AC2
+        text: A missing query exits with status 1
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: cli
+          name: main._run_quick
+        - id: ollama
+          actor: A-ollama
+      steps:
+        - from: dev
+          to: cli
+          msg: ca -q query
+        - from: cli
+          to: ollama
+          msg: chat(stream, architect model, keep_alive=0)
+        - from: ollama
+          to: dev
+          msg: streamed tokens
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-007
+    title: Gather requirements into a spec file
+    goal: Developer turns an architect interview into a written requirements document
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: A spec that can be fed to the pipeline
+    preconditions:
+      - Ollama running
+    trigger: Developer runs `ca --spec [--spec-out path]`
+    main_flow:
+      - System opens spec mode and the Architect greets the Developer
+      - Developer and Architect discuss goals, constraints and acceptance criteria
+      - Developer types /finalize
+      - Architect writes the spec (Overview, Goals, Acceptance Criteria, Technical Constraints, Out 
+        of Scope, Implementation Notes) with write_file to spec_YYYYMMDD_HHMMSS.txt or --spec-out
+      - System confirms the file and shows `ca --pipeline --req-file <file>`
+      - 'System updates ## Open Requirements in code_assistant.md when project context is enabled'
+    extensions:
+      - at: 2
+        condition: Developer types /clear
+        steps:
+          - System wipes the discussion and the Architect greets again
+      - at: 2
+        condition: Developer types /exit, /quit, /q, Ctrl-D or Ctrl-C
+        steps:
+          - System ends without writing a file
+    errors:
+      - at: 4
+        condition: No file exists at the output path after finalize
+        steps:
+          - System warns the file may have been saved elsewhere; code_assistant.md is not updated
+      - at: 2
+        condition: Unknown slash command
+        steps:
+          - System prints 'Unknown command'
+    postconditions:
+      success:
+        - Spec file on disk
+        - Open Requirements refreshed
+      failure:
+        - No file written
+    acceptance_criteria:
+      - id: UC-007-AC1
+        text: /finalize writes the spec only at the exact path in the banner
+      - id: UC-007-AC2
+        text: /exit and Ctrl-D leave no spec file
+      - id: UC-007-AC3
+        text: Spec mode supports only /finalize, /clear, /help and /exit (/quit, /q)
+    relations:
+      - type: include
+        target: UC-015
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: spec
+          name: SpecREPL
+        - id: arch
+          name: Spec Architect (tools on)
+        - id: pc
+          name: ProjectContext
+      steps:
+        - from: dev
+          to: spec
+          msg: ca --spec
+        - from: spec
+          to: arch
+          msg: greet
+        - loop:
+            when: until /finalize
+            steps:
+              - from: dev
+                to: spec
+                msg: answer
+              - from: spec
+                to: arch
+                msg: run(history)
+        - from: dev
+          to: spec
+          msg: /finalize
+        - from: spec
+          to: arch
+          msg: write_file(spec path)
+        - from: spec
+          to: pc
+          msg: update_from_spec
+        - from: spec
+          to: dev
+          msg: next-step panel
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-008
+    title: Generate a test case document
+    goal: Developer gets a structured test case specification from a QA-agent interview
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Concrete unit, integration and end-to-end cases
+    preconditions:
+      - Ollama running
+    trigger: Developer runs `ca --test [--req-file spec] [--test-out path]`
+    main_flow:
+      - System opens test mode; the QA agent starts (reads the requirement file with read_file when 
+        --req-file is given)
+      - Developer and QA agent discuss critical paths and edge cases
+      - Developer types /finalize
+      - QA agent writes test_cases_YYYYMMDD_HHMMSS.md (or --test-out) covering strategy, unit, 
+        integration, end-to-end, edge cases and, if applicable, performance/security
+      - System confirms the file and shows how to use it with `ca --pipeline --test-file`
+    extensions:
+      - at: 1
+        condition: No requirement file
+        steps:
+          - QA agent asks the Developer to describe the project
+      - at: 2
+        condition: /clear
+        steps:
+          - Discussion is reset
+      - at: 2
+        condition: /exit, Ctrl-D
+        steps:
+          - Session ends without a file
+    errors:
+      - at: 1
+        condition: Requirement file unreadable
+        steps:
+          - System warns and asks the Developer for a description
+      - at: 4
+        condition: No file at output path
+        steps:
+          - System warns the document may be elsewhere
+    postconditions:
+      success:
+        - Test case document on disk
+      failure:
+        - No file written
+    acceptance_criteria:
+      - id: UC-008-AC1
+        text: Test mode does not update code_assistant.md
+      - id: UC-008-AC2
+        text: /finalize writes to the path shown in the banner or prints a warning if absent
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: trepl
+          name: TestREPL
+        - id: qa
+          name: Test-Spec Agent
+      steps:
+        - from: dev
+          to: trepl
+          msg: ca --test
+        - from: trepl
+          to: qa
+          msg: start session
+        - loop:
+            when: until /finalize
+            steps:
+              - from: dev
+                to: trepl
+                msg: message
+              - from: trepl
+                to: qa
+                msg: run(history)
+        - from: dev
+          to: trepl
+          msg: /finalize
+        - from: trepl
+          to: qa
+          msg: write_file(test doc)
+        - from: trepl
+          to: dev
+          msg: path + next steps
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-009
+    title: Manage conversation sessions and history
+    goal: Developer saves, resumes and trims conversation context
+    primary_actor: A-developer
+    stakeholders:
+      - who: Developer
+        interest: Continue work later; stay inside the context window
+    preconditions:
+      - REPL running (or --resume given)
+    trigger: Developer uses /save, /resume, /sessions, /clear, /compact or --resume
+    main_flow:
+      - Developer enters /save [name]
+      - System writes <sessions_dir>/<name|session>_<unix-ts>.json with role and content of each 
+        message
+      - Later Developer runs `ca --resume <name>` or /resume <name>
+      - System loads the file by path, file name, or newest name-prefix match and (for /resume) 
+        replaces the history
+    extensions:
+      - at: 1
+        condition: /sessions
+        steps:
+          - System lists saved sessions, newest first
+      - at: 1
+        condition: /compact
+        steps:
+          - System replaces the older half of messages with a 300-char-per-message summary
+      - at: 1
+        condition: /clear
+        steps:
+          - System empties the history
+      - at: 1
+        condition: History exceeds max_history_chars (24000)
+        steps:
+          - System compacts automatically
+    errors:
+      - at: 4
+        condition: Session not found or invalid JSON
+        steps:
+          - System shows an error and the history is not replaced
+      - at: 3
+        condition: /resume without a name
+        steps:
+          - System prints the usage
+    postconditions:
+      success:
+        - Session stored or restored
+      failure:
+        - History unchanged
+    acceptance_criteria:
+      - id: UC-009-AC1
+        text: Saved sessions persist only role and content; tool_calls are not stored
+      - id: UC-009-AC2
+        text: Compaction is skipped when there are fewer than 4 messages
+      - id: UC-009-AC3
+        text: A missing session name prints 'Session not found' and returns no messages
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL
+        - id: hist
+          name: History
+        - id: store
+          name: session.persistence
+      steps:
+        - from: dev
+          to: repl
+          msg: /save name
+        - from: repl
+          to: store
+          msg: save_session(history, name)
+        - from: dev
+          to: repl
+          msg: /resume name
+        - from: repl
+          to: store
+          msg: load_session(name)
+        - from: store
+          to: repl
+          msg: messages
+          reply: true
+        - from: repl
+          to: hist
+          msg: clear + append
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-010
+    title: Attach files to the conversation context
+    goal: Developer gives the assistant specific files or a requirement document to work from
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: The assistant sees the right files
+    preconditions:
+      - REPL running or ca starting
+    trigger: Developer uses /add, /summarize, --req-file, --test-file, --context or config 
+      context_files
+    main_flow:
+      - Developer names a file or directory
+      - System reads the text and prepends it to history as a context message pair
+      - System reports characters or files loaded
+    extensions:
+      - at: 1
+        condition: --req-file without a prompt
+        steps:
+          - System auto-sends 'Please implement everything described in the requirement document'
+      - at: 1
+        condition: /add of a directory
+        steps:
+          - System adds every file under 128,000 bytes, recursively
+      - at: 1
+        condition: /summarize <file>
+        steps:
+          - System streams a summary from the architect model without changing history
+      - at: 1
+        condition: Context file larger than 200 KB (--context/context_files)
+        steps:
+          - System skips it with a warning
+    errors:
+      - at: 1
+        condition: Path does not exist
+        steps:
+          - /add and /summarize print 'Not found'; --context prints a warning; --req-file and 
+            --test-file must exist or Typer rejects them
+      - at: 1
+        condition: /summarize target is a directory or larger than 200 KB
+        steps:
+          - System prints an error
+      - at: 1
+        condition: --req-file or --test-file unreadable
+        steps:
+          - System prints an error and exits 1
+    postconditions:
+      success:
+        - 'Files in history, order: code_assistant.md first, then task_log, context files, test file,
+          req file'
+      failure:
+        - Nothing added
+    acceptance_criteria:
+      - id: UC-010-AC1
+        text: code_assistant.md is at history[0] when loaded at startup, after all other context 
+          files
+      - id: UC-010-AC2
+        text: /add of a single file does not enforce a size limit; a directory skips files of 
+          128,000 bytes or more
+      - id: UC-010-AC3
+        text: /summarize refuses files over 200,000 bytes
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL._add_context / main()
+        - id: hist
+          name: History.add_context_file
+      steps:
+        - from: dev
+          to: repl
+          msg: /add path or --req-file path
+        - from: repl
+          to: hist
+          msg: add_context_file(path, content)
+        - from: repl
+          to: dev
+          msg: Added N chars
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-011
+    title: Index a codebase for semantic and symbol search
+    goal: Developer makes the code searchable so answers cite relevant files
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama
+    stakeholders:
+      - who: Developer
+        interest: Relevant context without manual attaching
+    preconditions:
+      - Ollama has the embedding model (nomic-embed-text) for /index
+    trigger: Developer enters /index <dir>, /ast <dir> or /rag
+    main_flow:
+      - Developer enters /index <dir>
+      - System splits files at function/class boundaries (fixed-size chunks otherwise), embeds them 
+        with Ollama and stores them in ChromaDB (.chroma), skipping files whose SHA-256 is unchanged
+      - System refreshes the retriever and reports the total chunk count
+    extensions:
+      - at: 1
+        condition: /ast <dir>
+        steps:
+          - System builds a SQLite symbol index (.ca_ast) for Python, JS, TS and Rust and reports 
+            symbols indexed
+          - The symbol outline is injected into history on next startup
+      - at: 1
+        condition: /rag
+        steps:
+          - System shows the chunk count, or a warning that the index is not initialised
+    errors:
+      - at: 1
+        condition: Missing directory argument
+        steps:
+          - System prints the usage
+      - at: 1
+        condition: AST indexing fails
+        steps:
+          - "System prints 'AST indexing failed: ...'"
+    postconditions:
+      success:
+        - Index updated; agents may call search_codebase and find_symbols
+      failure:
+        - Index unchanged
+    acceptance_criteria:
+      - id: UC-011-AC1
+        text: Re-indexing an unchanged file does not re-embed it
+      - id: UC-011-AC2
+        text: Each query injects at most rag_top_k (default 5) chunks
+      - id: UC-011-AC3
+        text: Pipeline runs re-index AST and refresh RAG after phases 2 and 4 when the indexes exist
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL
+        - id: idx
+          name: CodebaseIndexer
+        - id: ollama
+          actor: A-ollama
+        - id: chroma
+          name: ChromaDB (.chroma)
+      steps:
+        - from: dev
+          to: repl
+          msg: /index dir
+        - from: repl
+          to: idx
+          msg: index_directory(dir)
+        - from: idx
+          to: ollama
+          msg: embed(chunks)
+        - from: idx
+          to: chroma
+          msg: upsert
+        - from: repl
+          to: dev
+          msg: N chunks total
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-012
+    title: View and change configuration
+    goal: Developer inspects where each setting comes from and changes models or modes
+    primary_actor: A-developer
+    stakeholders:
+      - who: Developer
+        interest: Per-project overrides without fragmenting machine settings
+    preconditions:
+      - REPL running
+    trigger: Developer enters /config, /config init, /model, /debate or /pipeline, or starts ca for 
+      the first time in a directory
+    main_flow:
+      - Developer enters /config
+      - System prints key settings with the active ca.config and machine config files and a source 
+        label (project, machine, env, default)
+    extensions:
+      - at: 1
+        condition: /config init
+        steps:
+          - System writes a commented ca.config template to the current directory unless it already 
+            exists
+      - at: 1
+        condition: First launch in a directory without ca.config
+        steps:
+          - System silently creates the ca.config template
+      - at: 1
+        condition: /model arch|impl <name>
+        steps:
+          - System changes the architect or implementer model for the session
+      - at: 1
+        condition: /debate on|off or /pipeline on|off
+        steps:
+          - System toggles the mode; without an argument it shows the state
+      - at: 1
+        condition: /help, /exit, /quit, /q, Ctrl-D
+        steps:
+          - System shows help or quits
+    errors:
+      - at: 1
+        condition: Unknown slash command
+        steps:
+          - System prints 'Unknown command' and a pointer to /help
+      - at: 1
+        condition: Invalid argument to /model, /debate or /pipeline
+        steps:
+          - System prints the usage
+      - at: 1
+        condition: TOML file malformed
+        steps:
+          - System ignores that file silently
+    postconditions:
+      success:
+        - Settings shown or changed for this session
+      failure:
+        - No change
+    acceptance_criteria:
+      - id: UC-012-AC1
+        text: Priority is init/CLI, then CA_* env, .env, ca.config, ~/.code-assistant/config.toml, 
+          defaults
+      - id: UC-012-AC2
+        text: feedback_enabled, feedback_dir, few_shot_max, sessions_dir, log_dir, log_level and 
+          serper_api_key in ca.config are ignored
+      - id: UC-012-AC3
+        text: /config init never overwrites an existing ca.config
+      - id: UC-012-AC4
+        text: /model changes persist only for the running session
+      - id: UC-012-AC5
+        text: "`ca --version` prints 'ca version <package version>' and exits"
+    nfr:
+      - Config is read once at import; edits need a restart
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: repl
+          name: REPL._handle_slash
+        - id: cfg
+          name: config (Config singleton)
+      steps:
+        - from: dev
+          to: repl
+          msg: /config
+        - from: repl
+          to: cfg
+          msg: config_sources()
+        - from: cfg
+          to: repl
+          msg: field → project|machine|env|default
+          reply: true
+        - from: repl
+          to: dev
+          msg: settings table
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-013
+    title: Discover better models for this hardware
+    goal: Developer learns which Ollama models fit the machine and applies them
+    primary_actor: A-developer
+    secondary_actors:
+      - A-ollama-library
+    stakeholders:
+      - who: Developer
+        interest: Best model that fits in RAM
+    preconditions:
+      - Internet access
+      - psutil installed
+    trigger: Developer runs `ca --discover-models`
+    main_flow:
+      - System detects hardware and queries the Ollama library (fresh, cache bypassed)
+      - System ranks models per role and prints a recommendation table
+      - System finds roles whose top recommendation differs from the current model and fits in RAM
+      - Developer confirms
+      - System writes the new model names into ~/.code-assistant/config.toml and asks for a restart
+    extensions:
+      - at: 3
+        condition: No role has a better fitting recommendation
+        steps:
+          - System reports the models are already recommended and exits
+      - at: 4
+        condition: Developer declines
+        steps:
+          - System makes no change
+      - at: 1
+        condition: REPL start with a fresh (<24 h) cache holding an upgrade for architect or 
+          implementer
+        steps:
+          - System prints a one-line 'Newer model available' hint
+    errors:
+      - at: 1
+        condition: Recommendations cannot be fetched
+        steps:
+          - System prints an error and exits 1
+      - at: 1
+        condition: psutil missing
+        steps:
+          - System tells the Developer to install psutil and exits 1
+    postconditions:
+      success:
+        - Machine config updated (only on confirmation)
+      failure:
+        - Config unchanged
+    acceptance_criteria:
+      - id: UC-013-AC1
+        text: Nothing is written to config.toml without confirmation
+      - id: UC-013-AC2
+        text: Only recommendations that fit in RAM are applied
+      - id: UC-013-AC3
+        text: Cached recommendations expire after 24 hours
+    nfr:
+      - Cache at ~/.code-assistant/model_cache.json
+    sequence:
+      participants:
+        - id: dev
+          actor: A-developer
+        - id: cli
+          name: main --discover-models
+        - id: md
+          name: model_discovery
+        - id: lib
+          actor: A-ollama-library
+      steps:
+        - from: dev
+          to: cli
+          msg: ca --discover-models
+        - from: cli
+          to: md
+          msg: get_recommendations(use_cache=False)
+        - from: md
+          to: lib
+          msg: query model library
+        - from: lib
+          to: md
+          msg: models
+          reply: true
+        - from: cli
+          to: dev
+          msg: table + confirm?
+          reply: true
+        - opt:
+            when: confirmed
+            steps:
+              - from: cli
+                to: cli
+                msg: write ~/.code-assistant/config.toml
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-014
+    title: Guard file and shell actions
+    goal: Agent file and shell actions are approved, safe and traceable
+    level: subfunction
+    primary_actor: A-developer
+    stakeholders:
+      - who: Developer
+        interest: No silent destruction of existing work
+    preconditions:
+      - An agent issues write_file, edit_file or run_shell
+    trigger: Agent tool call
+    main_flow:
+      - System shows the diff or command
+      - System asks for confirmation unless auto_approve is true (default) or stdin is not a TTY
+      - System checks that an existing file was read earlier in the session or run
+      - System applies the change and returns a result string
+    extensions:
+      - at: 2
+        condition: Developer answers no
+        steps:
+          - System returns a cancellation message; no change is made
+      - at: 3
+        condition: Write would shrink a file of 10+ lines by more than 60%
+        steps:
+          - System blocks it unless force_overwrite=true
+    errors:
+      - at: 3
+        condition: File not read first
+        steps:
+          - "System returns 'Error: ... has not been read yet'"
+      - at: 4
+        condition: edit_file old_string not found
+        steps:
+          - 'System returns an Error: string'
+      - at: 4
+        condition: Shell command runs longer than 120 s
+        steps:
+          - "System returns 'Error: command timed out after 120 seconds.'"
+    postconditions:
+      success:
+        - Change applied or declined explicitly
+      failure:
+        - No change
+    acceptance_criteria:
+      - id: UC-014-AC1
+        text: Overwriting or editing an existing file that was not read first returns an Error
+      - id: UC-014-AC2
+        text: The regression guard blocks a >60% shrink of files with 10+ lines unless 
+          force_overwrite is set
+      - id: UC-014-AC3
+        text: run_shell has a 120-second timeout and returns combined stdout, stderr and the exit 
+          code
+      - id: UC-014-AC4
+        text: With the default auto_approve=true no confirmation prompt appears, including for 
+          run_shell; --no-auto-approve restores prompts
+      - id: UC-014-AC5
+        text: web_search returns an 'enable' message unless web_search_enabled is true; fetch_url is
+          always available
+    sequence:
+      participants:
+        - id: agent
+          name: Agent
+        - id: tool
+          name: file_ops / shell
+        - id: ui
+          name: ui.console.confirm
+        - id: dev
+          actor: A-developer
+      steps:
+        - from: agent
+          to: tool
+          msg: write_file / edit_file / run_shell
+        - from: tool
+          to: ui
+          msg: confirm()
+        - alt:
+            - when: auto_approve or non-TTY
+              steps:
+                - from: ui
+                  to: tool
+                  msg: 'True'
+                  reply: true
+            - when: interactive
+              steps:
+                - from: ui
+                  to: dev
+                  msg: y/N?
+                - from: dev
+                  to: ui
+                  msg: answer
+                  reply: true
+        - from: tool
+          to: agent
+          msg: 'result or Error:'
+          reply: true
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-015
+    title: Maintain project memory files
+    goal: The assistant remembers the project between sessions without being re-briefed
+    level: subfunction
+    primary_actor: A-developer
+    stakeholders:
+      - who: Developer
+        interest: Persistent context, automatic and silent
+    preconditions:
+      - project_context_enabled or ca_memory_enabled (both default true)
+    trigger: REPL start, spec finalize, pipeline completion
+    main_flow:
+      - On first launch System scans pyproject.toml or package.json (no LLM) and creates 
+        code_assistant.md
+      - At startup System loads ca_memory/task_log.md and code_assistant.md into history
+      - After a pipeline run System regenerates code_assistant.md (keeping Work History and Open 
+        Requirements)
+      - System updates ca_memory/task_log.md, file_registry.md and archives the req file
+    extensions:
+      - at: 3
+        condition: Spec finalized (UC-007)
+        steps:
+          - 'Only ## Open Requirements is updated'
+    errors:
+      - at: 1
+        condition: Any step fails
+        steps:
+          - System logs a warning and carries on
+    postconditions:
+      success:
+        - Memory files current
+      failure:
+        - Stale memory only
+    acceptance_criteria:
+      - id: UC-015-AC1
+        text: ensure() never overwrites an existing code_assistant.md
+      - id: UC-015-AC2
+        text: code_assistant.md writes are atomic (.tmp then replace)
+      - id: UC-015-AC3
+        text: Reviewer receives a pre-run vs post-run file snapshot so pre-existing files are 
+          treated as ground truth
+    sequence:
+      participants:
+        - id: sys
+          name: REPL / Pipeline
+        - id: pc
+          name: ProjectContext
+        - id: mem
+          name: CaMemory
+      steps:
+        - from: sys
+          to: pc
+          msg: ensure() / update_from_pipeline / update_from_spec
+        - from: sys
+          to: mem
+          msg: snapshot_files / update_from_pipeline / task_log_content
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added
+  - id: UC-016
+    title: Learn from past mistakes
+    goal: Mistake and correction pairs improve later prompts and can be exported for fine-tuning
+    level: subfunction
+    primary_actor: A-developer
+    stakeholders:
+      - who: Developer
+        interest: Fewer repeated mistakes without GPU training
+    preconditions:
+      - feedback_enabled (default true)
+    trigger: Start and end of a pipeline run; export command
+    main_flow:
+      - At pipeline start System appends up to few_shot_max (3) recent examples to the implementer 
+        and tester prompts
+      - At pipeline end System extracts tool_error, review_issue and test_failure pairs and appends 
+        them to ~/.code-assistant/feedback/feedback.jsonl
+      - Developer may run `python -m code_assistant.feedback.export --out training.jsonl` for ChatML
+        export
+    errors:
+      - at: 2
+        condition: Collection or save fails
+        steps:
+          - System logs a warning; the run is not aborted
+    postconditions:
+      success:
+        - Feedback pool grows
+      failure:
+        - No new records
+    acceptance_criteria:
+      - id: UC-016-AC1
+        text: feedback_dir is always absolute and cannot be overridden from ca.config
+      - id: UC-016-AC2
+        text: No few-shot section is injected when few_shot_max is 0 or no records exist
+    sequence:
+      participants:
+        - id: pipe
+          name: Pipeline
+        - id: enr
+          name: feedback.enricher
+        - id: col
+          name: feedback.collector
+      steps:
+        - from: pipe
+          to: enr
+          msg: enrich_impl_system / enrich_tester_system
+        - from: pipe
+          to: col
+          msg: collect(pipeline, task)
+        - from: col
+          to: col
+          msg: save(records) to feedback.jsonl
+    history:
+      - version: 1
+        task: t-20261213-c683
+        change: Added

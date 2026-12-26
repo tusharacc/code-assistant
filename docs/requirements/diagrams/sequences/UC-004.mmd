@@ -1,0 +1,31 @@
+sequenceDiagram
+    autonumber
+    actor dev as Developer
+    participant orch as Orchestrator
+    participant pipe as Pipeline.run
+    participant ver as verifier (SHA-256 gate)
+    participant git as Git repository
+    participant ollama as Ollama server
+    dev->>orch: task (--pipeline / pipeline on)
+    orch->>pipe: run(task)
+    opt tree dirty
+        pipe->>git: commit pre-pipeline checkpoint
+    end
+    pipe->>ollama: 1 Architect plan
+    pipe->>ollama: 2 Implementer codes
+    pipe->>ver: verify handoff SHA-256
+    alt no files or mismatch
+        pipe-->>dev: Pipeline halted
+    else gate passed
+        pipe->>git: commit phase 2 output
+    end
+    pipe->>ollama: 3 Reviewer findings (+ phantom-fix loop <= 2)
+    pipe->>ollama: 4 Implementer fixes HIGH/MEDIUM
+    pipe->>ollama: 5 gather run info + acceptance criteria
+    loop failures remain, max 3 rounds
+        pipe->>ollama: 6 Tester runs criteria
+        pipe->>ollama: Implementer fixes failures
+    end
+    pipe->>ollama: 7 documentation
+    pipe->>ollama: README agent
+    pipe-->>dev: messages + artifacts

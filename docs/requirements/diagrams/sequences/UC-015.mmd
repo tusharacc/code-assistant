@@ -1,0 +1,7 @@
+sequenceDiagram
+    autonumber
+    participant sys as REPL / Pipeline
+    participant pc as ProjectContext
+    participant mem as CaMemory
+    sys->>pc: ensure() / update_from_pipeline / update_from_spec
+    sys->>mem: snapshot_files / update_from_pipeline / task_log_content
